@@ -279,6 +279,23 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 	groupedAtt := h.groupAttachments(r, []pgtype.UUID{comment.ID})
 	resp := commentToResponse(comment, nil, groupedAtt[uuidToString(comment.ID)])
 	slog.Info("comment created", append(logger.RequestAttrs(r), "comment_id", uuidToString(comment.ID), "issue_id", issueID)...)
+
+	// Hermes dispatch idempotency markers (`<!-- hermes:dispatched=... -->`)
+	// are bookkeeping comments — they MUST NOT trigger downstream agent
+	// runs, mention enqueue, or even a CommentCreated websocket event,
+	// otherwise we get an infinite wake loop:
+	//   agent runs → outbound_request → Hermes dispatch → marker comment
+	//   → on_comment trigger → agent runs again …
+	// Keep the row in DB for audit / dedup, then return early.
+	if util.IsHermesMarkerComment(comment.Content) {
+		slog.Info("hermes marker comment skipped from triggers",
+			append(logger.RequestAttrs(r),
+				"issue_id", issueID,
+				"comment_id", uuidToString(comment.ID))...)
+		writeJSON(w, http.StatusCreated, resp)
+		return
+	}
+
 	h.publish(protocol.EventCommentCreated, uuidToString(issue.WorkspaceID), authorType, authorID, map[string]any{
 		"comment":             resp,
 		"issue_title":         issue.Title,
