@@ -110,7 +110,7 @@ func (s *AutopilotService) dispatchCreateIssue(ctx context.Context, ap db.Autopi
 	}
 
 	title := s.interpolateTemplate(ap)
-	description := s.buildIssueDescription(ap)
+	description := s.buildIssueDescription(ap, run.TriggerPayload)
 
 	issue, err := qtx.CreateIssueWithOrigin(ctx, db.CreateIssueWithOriginParams{
 		WorkspaceID:   ap.WorkspaceID,
@@ -333,12 +333,19 @@ func (s *AutopilotService) publishRunDone(workspaceID string, run db.AutopilotRu
 
 // buildIssueDescription appends an autopilot system instruction to the
 // user-provided description, asking the agent to rename the issue after
-// it understands the actual work.
-func (s *AutopilotService) buildIssueDescription(ap db.Autopilot) pgtype.Text {
+// it understands the actual work. It also embeds a machine-readable
+// `<!-- multica:state -->` block carrying fields propagated from the trigger
+// eventPayload (e.g. ado_task_id from line-intake), so the emoji-close flow can
+// later resolve the linked ADO work item. A nil/empty/legacy payload simply
+// omits the block, preserving the previous output byte-for-byte.
+func (s *AutopilotService) buildIssueDescription(ap db.Autopilot, triggerPayload []byte) pgtype.Text {
 	now := time.Now().UTC().Format("2006-01-02 15:04 UTC")
 	note := fmt.Sprintf("\n\n---\n*Autopilot run triggered at %s. After starting work, rename this issue to accurately reflect what you are doing.*", now)
-	base := ap.Description.String
-	return pgtype.Text{String: base + note, Valid: true}
+	base := ap.Description.String + note
+
+	state := parseEventPayloadState(triggerPayload)
+	withState := appendStateBlock(base, state)
+	return pgtype.Text{String: withState, Valid: true}
 }
 
 // interpolateTemplate replaces {{date}} in the issue title template.
