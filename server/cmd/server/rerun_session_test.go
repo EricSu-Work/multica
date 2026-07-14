@@ -129,6 +129,62 @@ func TestGetLastTaskSessionFallbackPoisonedClassifier(t *testing.T) {
 	}
 }
 
+// TestGetLastTaskSessionExcludesIncompleteDeliverable is the SQL-level half
+// of the LIF-11122 fix: a task that ended with the incomplete_deliverable
+// failure_reason (planner ran out of turn budget before writing all its
+// deliverables and emitted the incomplete marker) must be excluded from the
+// (agent_id, issue_id) resume lookup, exactly like the other poisoned
+// classifiers. Otherwise a rerun would resume the poisoned "half-done"
+// session. NOTE: the workdir is still reused — that half is the daemon
+// claim-handler decoupling (fresh session, reused workdir) — so the rerun
+// starts a clean conversation but continues from the artifacts already
+// written, which is what breaks the fresh-workdir loop.
+func TestGetLastTaskSessionExcludesIncompleteDeliverable(t *testing.T) {
+	if testPool == nil {
+		t.Skip("no database connection")
+	}
+
+	issueID, agentID, runtimeID := setupRerunTestFixture(t)
+	t.Cleanup(func() { cleanupRerunFixture(t, issueID) })
+
+	ctx := context.Background()
+
+	// A healthy older session that SHOULD be resumable.
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, started_at, completed_at, session_id, work_dir, failure_reason)
+		VALUES ($1, $2, $3, 'failed', 0, now() - interval '2 minutes', now() - interval '2 minutes', 'HEALTHY-SESSION', '/tmp/healthy', 'timeout')
+	`, agentID, runtimeID, issueID); err != nil {
+		t.Fatalf("insert healthy failed task: %v", err)
+	}
+
+	// The most recent task is an incomplete-deliverable poisoned failure.
+	// Without the SQL exclusion the resume lookup would return it.
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, started_at, completed_at, session_id, work_dir, failure_reason)
+		VALUES ($1, $2, $3, 'failed', 0, now() - interval '30 seconds', now() - interval '30 seconds', 'INCOMPLETE-SESSION', '/tmp/incomplete', 'incomplete_deliverable')
+	`, agentID, runtimeID, issueID); err != nil {
+		t.Fatalf("insert incomplete_deliverable failed task: %v", err)
+	}
+
+	queries := db.New(testPool)
+	prior, err := queries.GetLastTaskSession(ctx, db.GetLastTaskSessionParams{
+		AgentID: pgtype.UUID{Bytes: parseUUIDBytes(agentID), Valid: true},
+		IssueID: pgtype.UUID{Bytes: parseUUIDBytes(issueID), Valid: true},
+	})
+	if err != nil {
+		t.Fatalf("GetLastTaskSession failed: %v", err)
+	}
+	if !prior.SessionID.Valid {
+		t.Fatal("expected to fall back to the healthy failed session, got no session")
+	}
+	if prior.SessionID.String == "INCOMPLETE-SESSION" {
+		t.Fatal("rerun would inherit incomplete_deliverable session — SQL filter is not active")
+	}
+	if prior.SessionID.String != "HEALTHY-SESSION" {
+		t.Fatalf("expected HEALTHY-SESSION, got %q", prior.SessionID.String)
+	}
+}
+
 // TestRerunIssueSetsForceFreshSession asserts the manual rerun flow flags
 // the new task so the daemon claim handler skips the resume lookup. This
 // is the call-site half of the fix: even if the SQL filter ever misses a

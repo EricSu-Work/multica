@@ -70,6 +70,39 @@ the matcher being too permissive on long outputs.`,
 			output: strings.Repeat("All checks passed and the bug is fixed. ", 10) + "i reached the iteration limit while debugging earlier.",
 			wantOK: false,
 		},
+		{
+			name:       "incomplete deliverable marker canonical",
+			output:     "MULTICA_TASK_INCOMPLETE: spec written, impl-plan not written",
+			wantOK:     true,
+			wantReason: FailureReasonIncompleteDeliverable,
+		},
+		{
+			name:       "incomplete deliverable marker case insensitive",
+			output:     "multica_task_incomplete: ran out of budget",
+			wantOK:     true,
+			wantReason: FailureReasonIncompleteDeliverable,
+		},
+		{
+			// The incomplete-deliverable marker is EXEMPT from the length
+			// cap: an agent reporting an incomplete deliverable legitimately
+			// summarises the work it did finish, so the surrounding text is
+			// long. The other markers stay length-capped (regression above);
+			// this one must still fire past poisonedOutputMaxLen.
+			name: "incomplete deliverable marker in a long summary still fires",
+			output: strings.Repeat("Finished writing docs/specs/VSTS-spec.md with full field mapping and impact analysis. ", 8) +
+				"\nMULTICA_TASK_INCOMPLETE: spec + modelmap written, impl-plan not written (turn budget exhausted)",
+			wantOK:     true,
+			wantReason: FailureReasonIncompleteDeliverable,
+		},
+		{
+			// A real long conclusion that merely mentions the token in prose
+			// (not as the verbatim sentinel) — the sentinel is distinctive
+			// enough that ordinary prose won't contain it, but guard anyway
+			// that a normal completion without the exact token is not flagged.
+			name:   "long normal completion without the sentinel is not poisoned",
+			output: strings.Repeat("Wrote all three plan files and verified them. ", 12),
+			wantOK: false,
+		},
 	}
 
 	for _, tc := range cases {
