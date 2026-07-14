@@ -1095,23 +1095,43 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Look up the prior session for this (agent, issue) pair so the daemon
-		// can resume the Claude Code conversation context.
+		// can resume the Claude Code conversation context AND reuse the prior
+		// working directory.
 		//
-		// Skip the lookup when the task was flagged as a manual rerun: the
-		// user just judged the prior output bad, so the daemon must start a
-		// fresh agent session instead of resuming the same conversation that
-		// produced that output.
-		if !task.ForceFreshSession {
-			if prior, err := h.Queries.GetLastTaskSession(r.Context(), db.GetLastTaskSessionParams{
-				AgentID: task.AgentID,
-				IssueID: task.IssueID,
-			}); err == nil && prior.SessionID.Valid {
-				if prior.RuntimeID == task.RuntimeID {
-					resp.PriorSessionID = prior.SessionID.String
-				}
-				if prior.WorkDir.Valid {
-					resp.PriorWorkDir = prior.WorkDir.String
-				}
+		// These two things are decoupled on purpose (MUL/LIF-11122):
+		//
+		//   - PriorSessionID (conversation resume) is skipped on a fresh
+		//     rerun: the user just judged the prior *conversation* bad, so
+		//     the agent must start a clean agent session instead of replaying
+		//     the same poisoned context.
+		//
+		//   - PriorWorkDir (on-disk artifacts) is ALWAYS reused when
+		//     available. A rerun that started from an empty workdir throws
+		//     away any spec/plan files the prior turn already wrote, so the
+		//     agent burns the whole turn re-writing them and never reaches the
+		//     next step — a structural loop where every rerun re-does step 1
+		//     and runs out of budget before step 2 (LIF-11122: planner wrote
+		//     the spec, ran out of turn budget before impl-plan, got rerun as
+		//     fresh, lost the spec, rewrote it, repeat). Fresh *session* must
+		//     not imply fresh *workdir*: a clean conversation continuing from
+		//     the artifacts the prior turn produced is exactly what breaks the
+		//     loop.
+		//
+		// GetLastTaskSession already excludes poisoned terminal states
+		// (iteration_limit / agent_fallback_message) so neither the resumed
+		// session nor the reused workdir inherits a known-bad run.
+		if prior, err := h.Queries.GetLastTaskSession(r.Context(), db.GetLastTaskSessionParams{
+			AgentID: task.AgentID,
+			IssueID: task.IssueID,
+		}); err == nil && prior.SessionID.Valid {
+			// Conversation resume: gated on ForceFreshSession + runtime match.
+			if !task.ForceFreshSession && prior.RuntimeID == task.RuntimeID {
+				resp.PriorSessionID = prior.SessionID.String
+			}
+			// Workdir reuse: always, regardless of ForceFreshSession, so the
+			// agent continues from the artifacts the prior turn wrote.
+			if prior.WorkDir.Valid {
+				resp.PriorWorkDir = prior.WorkDir.String
 			}
 		}
 	}
